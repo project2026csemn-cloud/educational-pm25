@@ -28,7 +28,8 @@ manageUsersUpdate:`${BASE}/api/manage/users/update`,
 notificationPreferences:`${BASE}/api/auth/notification_preferences`,
 notifications:`${BASE}/api/auth/notifications`,
 notificationRead:`${BASE}/api/auth/notifications/read`,
-wifiManage:`${BASE}/api/manage/wifi`
+wifiManage:`${BASE}/api/manage/wifi`,
+time:`${BASE}/api/time`
 };
 const TOTAL_NODES=3;
 const MOTHER_OFFLINE_MS=90*1000;
@@ -6677,12 +6678,67 @@ e
 );
 }
 }
+// ===== Server-synced clock (Cloudflare Worker /api/time) =====
+// Time comes from API.time; between syncs it is advanced with performance.now(),
+// which is not affected by the visitor changing their device clock.
+const CLOCK_SYNC_INTERVAL_MS=60*1000;
+const CLOCK_SYNC_TIMEOUT_MS=5000;
+let clockSyncBaseMs=null;      // server time (ms) at the moment of the last successful sync
+let clockSyncPerfAt=0;         // performance.now() at the moment of the last successful sync
+let clockSyncInFlight=false;   // prevents overlapping /api/time requests
+let clockSyncAttempted=false;  // true after the first sync attempt (success or failure)
+let clockSyncTimer=null;
+let clockTickTimer=null;
+function getClockNowMs(){
+  if(clockSyncBaseMs===null) return Date.now(); // fallback: device time (API never succeeded)
+  return clockSyncBaseMs+(performance.now()-clockSyncPerfAt);
+}
+function parseServerTimeMs(data){
+  if(!data||typeof data!=="object") return null;
+  const unix=Number(data.unix_ms);
+  if(Number.isFinite(unix)&&unix>1e12) return unix; // primary: unix_ms
+  let iso=data.server_time_utc;                      // secondary: server_time_utc
+  if(typeof iso==="string"&&iso.trim()){
+    iso=iso.trim();
+    if(/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(iso)){
+      iso=iso.replace(" ","T")+"Z"; // no timezone given -> treat as UTC
+    }
+    const ms=Date.parse(iso);
+    if(Number.isFinite(ms)) return ms;
+  }
+  return null;
+}
+async function syncServerTime(){
+  if(clockSyncInFlight) return;
+  clockSyncInFlight=true;
+  const controller=typeof AbortController!=="undefined"?new AbortController():null;
+  const timeoutId=setTimeout(()=>{if(controller)controller.abort();},CLOCK_SYNC_TIMEOUT_MS);
+  try{
+    const sentAt=performance.now();
+    const res=await fetch(API.time,{cache:"no-store",signal:controller?controller.signal:undefined});
+    if(!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data=await res.json();
+    const receivedAt=performance.now();
+    const serverMs=parseServerTimeMs(data);
+    if(serverMs===null) throw new Error("Invalid time payload");
+    clockSyncBaseMs=serverMs+(receivedAt-sentAt)/2; // compensate half of the round-trip time
+    clockSyncPerfAt=receivedAt;
+  }catch(e){
+    console.warn("Time sync failed; keeping previous sync or device time:",e);
+  }finally{
+    clearTimeout(timeoutId);
+    clockSyncInFlight=false;
+    clockSyncAttempted=true;
+    updateClock();
+  }
+}
 function updateClock(){
 if(
-$("clock")
+$("clock")&&
+clockSyncAttempted
 ){
 $("clock").textContent=
-new Date()
+new Date(getClockNowMs())
 .toLocaleString(
 "th-TH",
 {
@@ -6695,6 +6751,33 @@ timeStyle:
 }
 );
 }
+}
+function scheduleClockTick(){
+  clearTimeout(clockTickTimer);
+  clockTickTimer=null;
+  if(document.visibilityState!=="visible") return; // hidden tab: no per-second work
+  const delay=1000-(getClockNowMs()%1000)+20;      // align to the next second boundary
+  clockTickTimer=setTimeout(()=>{
+    updateClock();
+    scheduleClockTick();
+  },delay);
+}
+function initServerClock(){
+  syncServerTime(); // first sync on page load
+  scheduleClockTick();
+  clockSyncTimer=setInterval(()=>{
+    if(document.visibilityState==="visible") syncServerTime();
+  },CLOCK_SYNC_INTERVAL_MS);
+  document.addEventListener("visibilitychange",()=>{
+    if(document.visibilityState==="visible"){
+      syncServerTime(); // re-sync when the tab becomes visible again
+      updateClock();
+      scheduleClockTick();
+    }else{
+      clearTimeout(clockTickTimer);
+      clockTickTimer=null;
+    }
+  });
 }
 updateHistoryRangeButtonLabel();
 updateQuickRangeUI(
@@ -6713,10 +6796,7 @@ const scheduleStartup=(fn,delay)=>{
 scheduleStartup(bindEvents,60);
 scheduleStartup(bindHelp,180);
 // Heavy forecast/history data is loaded only when those pages are opened.
-setInterval(
-updateClock,
-1000
-);
+initServerClock();
 setInterval(()=>{
   if(document.visibilityState==="visible") loadRealtime();
 },15000);
