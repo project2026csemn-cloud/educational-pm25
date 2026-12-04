@@ -31,26 +31,6 @@ notificationRead:`${BASE}/api/auth/notifications/read`,
 wifiManage:`${BASE}/api/manage/wifi`,
 time:`${BASE}/api/time`
 };
-// ===== Server-synced clock: shared state =====
-// Declared early because station status, cache and clock code all call getClockNowMs().
-const CLOCK_SYNC_INTERVAL_MS=60*1000;
-const CLOCK_SYNC_SLOW_INTERVAL_MS=5*60*1000;
-const CLOCK_SYNC_TIMEOUT_MS=5000;
-const CLOCK_FIRST_SYNC_WAIT_MS=1500;
-const CLOCK_RESYNC_MIN_GAP_MS=5000;
-const CLOCK_JUMP_THRESHOLD_MS=5000;
-const CLOCK_VIEW_REFRESH_THRESHOLD_MS=2000;
-let clockSyncBaseMs=null;            // server time (ms) at the moment of the last successful sync
-let clockSyncPerfAt=0;               // performance.now() at the moment of the last successful sync
-let clockSyncInFlight=false;         // prevents overlapping /api/time requests
-let clockSyncAttempted=false;        // true after the first sync attempt (success or failure)
-let clockSyncFailCount=0;
-let clockSyncLastAttemptPerf=-Infinity;
-let clockSyncTimer=null;
-let clockTickTimer=null;
-let clockSyncWaiters=[];
-let clockLastTickDeviceMs=0;
-let clockLastTickPerfMs=0;
 const TOTAL_NODES=3;
 const MOTHER_OFFLINE_MS=90*1000;
 const $=
@@ -251,7 +231,7 @@ false
 function thaiNodeReadingDateTime(v){
   const d=parseDate(v);
   if(!d) return "--";
-  const now=new Date(getClockNowMs());
+  const now=new Date();
   const dayKey=x=>x.toLocaleDateString("en-CA",{timeZone:"Asia/Bangkok"});
   const todayKey=dayKey(now);
   const valueKey=dayKey(d);
@@ -789,7 +769,7 @@ if(!d){
 return false;
 }
 return(
-getClockNowMs()-
+Date.now()-
 d.getTime()
 <=
 MOTHER_OFFLINE_MS
@@ -808,7 +788,7 @@ function nodeStatusTime(node){
 function nodeIsFresh(node){
   const t=nodeStatusTime(node);
   if(!t)return false;
-  return getClockNowMs()-t.getTime()<=8*60*1000;
+  return Date.now()-t.getTime()<=8*60*1000;
 }
 function getNodeStatus(node){
   if(!node)return "offline";
@@ -848,47 +828,6 @@ if(authToken){
 let authUser=null;
 let authGoogleClientId="";
 let googleIdentityReady=false;
-// ===== Request error classification (shared by retry / backoff logic) =====
-function tagRequestError(e){
-  if(e&&typeof e==="object"){
-    if(e.name==="AbortError") e.isTimeout=true;
-    else if(e.name==="TypeError") e.isNetworkError=true;
-  }
-  return e;
-}
-function parseRetryAfterMs(value){
-  if(value===null||value===undefined||value==="") return null;
-  const sec=Number(value);
-  if(Number.isFinite(sec)) return Math.max(0,sec*1000);
-  const at=Date.parse(value);
-  return Number.isFinite(at)?Math.max(0,at-getClockNowMs()):null;
-}
-function makeHttpError(res){
-  const err=new Error(`HTTP ${res.status}`);
-  err.status=res.status;
-  try{err.retryAfterMs=parseRetryAfterMs(res.headers&&res.headers.get("Retry-After"));}catch(_){}
-  return err;
-}
-// "transient": network error, timeout, HTTP 5xx | "rate_limit": HTTP 429 | "fatal": other 4xx, API-level errors
-function classifyRequestError(err){
-  const status=Number(err&&err.status);
-  if(status===429) return "rate_limit";
-  if(status>=500) return "transient";
-  if(status>=400) return "fatal";
-  if(err&&(err.isTimeout||err.isNetworkError)) return "transient";
-  return "fatal";
-}
-// Delay (ms) before a single retry, or null when the request must not be retried.
-function getRetryDelayMs(err,attempt=1){
-  const kind=classifyRequestError(err);
-  const jitter=Math.floor(Math.random()*400);
-  if(kind==="transient") return 800*attempt+jitter;
-  if(kind==="rate_limit"){
-    const ra=err&&err.retryAfterMs; // null/undefined when the header is missing or hidden by CORS
-    return typeof ra==="number"&&ra<=5000?ra+jitter:null;
-  }
-  return null;
-}
 async function fetchJson(url,timeoutMs=15000){
 const controller=
 new AbortController();
@@ -918,13 +857,13 @@ Accept:"application/json",
 signal:controller.signal
 }
 );
-}catch(e){
-throw tagRequestError(e);
 }finally{
 clearTimeout(timer);
 }
 if(!r.ok){
-throw makeHttpError(r);
+throw new Error(
+`HTTP ${r.status}`
+);
 }
 const j=
 await r.json();
@@ -1038,12 +977,8 @@ console.warn(
 "History first attempt failed:",
 firstError
 );
-const retryDelay=getRetryDelayMs(firstError,1);
-if(retryDelay===null){
-throw firstError;
-}
 await new Promise(
-resolve=>setTimeout(resolve,retryDelay)
+resolve=>setTimeout(resolve,650)
 );
 j=
 await fetchJson(
@@ -6582,33 +6517,19 @@ observer.observe(target);
 }
 const LATEST_CACHE_KEY="pm25_latest_snapshot_v1";
 const LATEST_CACHE_MAX_AGE_MS=30*60*1000;
-const LATEST_CACHE_CLOCK_SKEW_MS=60*1000;
 // This prevents the initial skeleton from being removed by an early UI refresh.
 let overviewInitialSettled=false;
-// saved_at (device clock) is kept for compatibility; saved_at_server is added when the clock was synced.
 function saveLatestSnapshot(nodes){
   try{
-    const savedAtServer=clockSyncBaseMs!==null?Math.round(getClockNowMs()):null;
-    localStorage.setItem(LATEST_CACHE_KEY,JSON.stringify({saved_at:Date.now(),saved_at_server:savedAtServer,nodes}));
+    localStorage.setItem(LATEST_CACHE_KEY,JSON.stringify({saved_at:Date.now(),nodes}));
   }catch(_){}
-}
-// Age of the cached snapshot in ms (null if unknown). Uses server time when both sides have it.
-function getLatestSnapshotAgeMs(cached){
-  const savedServer=Number(cached?.saved_at_server);
-  if(clockSyncBaseMs!==null&&Number.isFinite(savedServer)&&savedServer>0){
-    return getClockNowMs()-savedServer;
-  }
-  const savedDevice=Number(cached?.saved_at);
-  if(!Number.isFinite(savedDevice)||savedDevice<=0)return null;
-  return Date.now()-savedDevice;
 }
 function restoreLatestSnapshot(){
   try{
     const raw=localStorage.getItem(LATEST_CACHE_KEY);
     if(!raw)return false;
     const cached=JSON.parse(raw);
-    const cacheAgeMs=getLatestSnapshotAgeMs(cached);
-    if(cacheAgeMs===null||cacheAgeMs<-LATEST_CACHE_CLOCK_SKEW_MS||cacheAgeMs>LATEST_CACHE_MAX_AGE_MS)return false;
+    if(!cached?.saved_at||Date.now()-Number(cached.saved_at)>LATEST_CACHE_MAX_AGE_MS)return false;
     const nodes=(Array.isArray(cached.nodes)?cached.nodes:[]).map(normalize).filter(Boolean);
     if(!nodes.length)return false;
     latestNodes=nodes;
@@ -6635,13 +6556,7 @@ let activeAdminDeviceId="Number 1";
 let adminMediaDragIndex=null;
 let notificationCheckBusy=false;
 async function loadInitial(){
-// Restore the cached snapshot after the first clock sync attempt (bounded wait) so its age is
-// checked against server time; skipped when live data has already arrived.
-waitForFirstClockSync(CLOCK_FIRST_SYNC_WAIT_MS).then(()=>{
-if(!latestNodes.length){
 restoreLatestSnapshot();
-}
-});
 try{
 // แสดงค่าจุดตรวจวัดทันทีที่ latest พร้อม โดยไม่รอ Mother/Alerts
 const latest=await loadLatest();
@@ -6684,30 +6599,10 @@ setOverviewLoadingState(false);
 updateNavigationDashboard();
 }
 }
-let realtimeInFlight=false;
-let realtimeFailCount=0;
-let realtimeBlockedUntilPerf=0;
-// Minimum wait (ms) before the next realtime poll after a failure; 0 keeps the normal 15 s cadence.
-function getRealtimeBackoffMs(err,failCount){
-  const status=Number(err&&err.status);
-  if(status===429){
-    const ra=err.retryAfterMs;
-    return Math.min(Math.max(typeof ra==="number"?ra:0,30000),120000);
-  }
-  if(status>=400&&status<500) return 60000; // other 4xx will not fix themselves by retrying quickly
-  if(classifyRequestError(err)!=="transient"||failCount<2) return 0;
-  return Math.min(15000*Math.pow(2,failCount-1),60000); // 30 s, then 60 s
-}
 async function loadRealtime(){
-if(realtimeInFlight||performance.now()<realtimeBlockedUntilPerf){
-return;
-}
-realtimeInFlight=true;
 try{
 const latest=await loadLatest();
 apiConnectionOnline=true;
-realtimeFailCount=0;
-realtimeBlockedUntilPerf=0;
 latestNodes=latest;
 latestRecord=latestNodes.at(-1)||null;
 saveLatestSnapshot(latestNodes);
@@ -6739,10 +6634,6 @@ updateCurrent();
 updateSmart();
 updateAlertUI();
 updateNavigationDashboard();
-realtimeFailCount++;
-realtimeBlockedUntilPerf=performance.now()+getRealtimeBackoffMs(e,realtimeFailCount);
-}finally{
-realtimeInFlight=false;
 }
 }
 async function loadHistorical(){
@@ -6790,13 +6681,17 @@ e
 // ===== Server-synced clock (Cloudflare Worker /api/time) =====
 // Time comes from API.time; between syncs it is advanced with performance.now(),
 // which is not affected by the visitor changing their device clock.
-// State variables are declared near the top of this file (next to API).
+const CLOCK_SYNC_INTERVAL_MS=60*1000;
+const CLOCK_SYNC_TIMEOUT_MS=5000;
+let clockSyncBaseMs=null;      // server time (ms) at the moment of the last successful sync
+let clockSyncPerfAt=0;         // performance.now() at the moment of the last successful sync
+let clockSyncInFlight=false;   // prevents overlapping /api/time requests
+let clockSyncAttempted=false;  // true after the first sync attempt (success or failure)
+let clockSyncTimer=null;
+let clockTickTimer=null;
 function getClockNowMs(){
   if(clockSyncBaseMs===null) return Date.now(); // fallback: device time (API never succeeded)
   return clockSyncBaseMs+(performance.now()-clockSyncPerfAt);
-}
-function getClockSource(){
-  return clockSyncBaseMs===null?"device":"server";
 }
 function parseServerTimeMs(data){
   if(!data||typeof data!=="object") return null;
@@ -6813,87 +6708,28 @@ function parseServerTimeMs(data){
   }
   return null;
 }
-// Resolves after the first sync attempt (success or failure) or after maxMs, whichever is first.
-function waitForFirstClockSync(maxMs){
-  if(clockSyncAttempted) return Promise.resolve();
-  return new Promise(resolve=>{
-    const timer=setTimeout(resolve,maxMs);
-    clockSyncWaiters.push(()=>{clearTimeout(timer);resolve();});
-  });
-}
-// Re-render status-dependent views when the effective clock moved (e.g. device clock was wrong).
-function refreshTimeDependentViews(){
-  if(!Array.isArray(latestNodes)||!latestNodes.length) return;
-  try{
-    renderMonitoring();
-    updateCurrent();
-    updateSmart();
-    updateNavigationDashboard();
-  }catch(e){
-    console.warn("Refresh after clock change failed:",e);
-  }
-}
-// Delay before the next sync after a failure: quick backoff for transient errors, slow for permanent ones.
-function getClockSyncNextDelayMs(err){
-  const kind=classifyRequestError(err);
-  const jitter=Math.floor(Math.random()*1000);
-  if(kind==="transient"){
-    return Math.min(5000*Math.pow(2,Math.max(0,clockSyncFailCount-1)),CLOCK_SYNC_INTERVAL_MS)+jitter;
-  }
-  if(kind==="rate_limit"){
-    const ra=err&&err.retryAfterMs;
-    if(typeof ra==="number"){
-      return Math.min(Math.max(ra,CLOCK_SYNC_INTERVAL_MS),CLOCK_SYNC_SLOW_INTERVAL_MS);
-    }
-    return CLOCK_SYNC_INTERVAL_MS;
-  }
-  return CLOCK_SYNC_SLOW_INTERVAL_MS; // other 4xx / invalid payload: retrying quickly will not help
-}
-function scheduleClockSync(delayMs){
-  clearTimeout(clockSyncTimer);
-  clockSyncTimer=null;
-  if(document.visibilityState!=="visible") return; // resumes from the visibilitychange handler
-  clockSyncTimer=setTimeout(()=>{
-    clockSyncTimer=null;
-    syncServerTime();
-  },delayMs);
-}
 async function syncServerTime(){
   if(clockSyncInFlight) return;
   clockSyncInFlight=true;
-  clockSyncLastAttemptPerf=performance.now();
   const controller=typeof AbortController!=="undefined"?new AbortController():null;
   const timeoutId=setTimeout(()=>{if(controller)controller.abort();},CLOCK_SYNC_TIMEOUT_MS);
-  let nextDelayMs=CLOCK_SYNC_INTERVAL_MS;
-  let clockShifted=false;
   try{
     const sentAt=performance.now();
     const res=await fetch(API.time,{cache:"no-store",signal:controller?controller.signal:undefined});
-    if(!res.ok) throw makeHttpError(res);
+    if(!res.ok) throw new Error(`HTTP ${res.status}`);
     const data=await res.json();
     const receivedAt=performance.now();
     const serverMs=parseServerTimeMs(data);
     if(serverMs===null) throw new Error("Invalid time payload");
-    const previousNowMs=getClockNowMs();
     clockSyncBaseMs=serverMs+(receivedAt-sentAt)/2; // compensate half of the round-trip time
     clockSyncPerfAt=receivedAt;
-    clockSyncFailCount=0;
-    clockShifted=Math.abs(getClockNowMs()-previousNowMs)>CLOCK_VIEW_REFRESH_THRESHOLD_MS;
   }catch(e){
-    tagRequestError(e);
-    clockSyncFailCount++;
-    nextDelayMs=getClockSyncNextDelayMs(e);
     console.warn("Time sync failed; keeping previous sync or device time:",e);
   }finally{
     clearTimeout(timeoutId);
     clockSyncInFlight=false;
     clockSyncAttempted=true;
     updateClock();
-    scheduleClockSync(nextDelayMs);
-    const waiters=clockSyncWaiters;
-    clockSyncWaiters=[];
-    waiters.forEach(fn=>{try{fn();}catch(_){}});
-    if(clockShifted) refreshTimeDependentViews();
   }
 }
 function updateClock(){
@@ -6901,7 +6737,6 @@ if(
 $("clock")&&
 clockSyncAttempted
 ){
-const source=getClockSource();
 $("clock").textContent=
 new Date(getClockNowMs())
 .toLocaleString(
@@ -6914,23 +6749,8 @@ dateStyle:
 timeStyle:
 "medium"
 }
-)+(source==="device"?" (เวลาเครื่อง)":"");
-$("clock").dataset.timeSource=source;
-$("clock").title=source==="server"
-?"เวลาจากเซิร์ฟเวอร์ (Asia/Bangkok)"
-:"ไม่สามารถซิงก์เวลากับเซิร์ฟเวอร์ได้ จึงใช้เวลาจากเครื่องผู้ใช้";
+);
 }
-}
-// If performance.now() and Date.now() diverge (device sleep/wake, clock change), re-sync at once.
-function detectClockJump(){
-  const deviceNow=Date.now();
-  const perfNow=performance.now();
-  if(clockLastTickPerfMs>0){
-    const drift=(deviceNow-clockLastTickDeviceMs)-(perfNow-clockLastTickPerfMs);
-    if(Math.abs(drift)>CLOCK_JUMP_THRESHOLD_MS) syncServerTime();
-  }
-  clockLastTickDeviceMs=deviceNow;
-  clockLastTickPerfMs=perfNow;
 }
 function scheduleClockTick(){
   clearTimeout(clockTickTimer);
@@ -6938,7 +6758,6 @@ function scheduleClockTick(){
   if(document.visibilityState!=="visible") return; // hidden tab: no per-second work
   const delay=1000-(getClockNowMs()%1000)+20;      // align to the next second boundary
   clockTickTimer=setTimeout(()=>{
-    detectClockJump();
     updateClock();
     scheduleClockTick();
   },delay);
@@ -6946,21 +6765,17 @@ function scheduleClockTick(){
 function initServerClock(){
   syncServerTime(); // first sync on page load
   scheduleClockTick();
+  clockSyncTimer=setInterval(()=>{
+    if(document.visibilityState==="visible") syncServerTime();
+  },CLOCK_SYNC_INTERVAL_MS);
   document.addEventListener("visibilitychange",()=>{
     if(document.visibilityState==="visible"){
-      clockLastTickPerfMs=0;
-      if(performance.now()-clockSyncLastAttemptPerf>=CLOCK_RESYNC_MIN_GAP_MS){
-        syncServerTime(); // re-sync when the tab becomes visible again
-      }else if(!clockSyncInFlight&&clockSyncTimer===null){
-        scheduleClockSync(CLOCK_SYNC_INTERVAL_MS);
-      }
+      syncServerTime(); // re-sync when the tab becomes visible again
       updateClock();
       scheduleClockTick();
     }else{
       clearTimeout(clockTickTimer);
       clockTickTimer=null;
-      clearTimeout(clockSyncTimer);
-      clockSyncTimer=null;
     }
   });
 }
@@ -9439,7 +9254,7 @@ let activeNotificationDetail=null;
 function formatNotificationTime(value){
   const d=value?new Date(String(value).replace(" ","T")+"Z"):null;
   if(!d||Number.isNaN(d.getTime()))return "--";
-  const diff=getClockNowMs()-d.getTime();
+  const diff=Date.now()-d.getTime();
   if(diff>=0&&diff<60000)return "เมื่อสักครู่";
   if(diff>=60000&&diff<3600000)return `${Math.floor(diff/60000)} นาทีที่แล้ว`;
   if(diff>=3600000&&diff<86400000)return `${Math.floor(diff/3600000)} ชั่วโมงที่แล้ว`;
